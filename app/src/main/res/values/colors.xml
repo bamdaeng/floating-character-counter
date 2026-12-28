@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_cream">#FFF9F0</color>
+    <color name="surface_white">#FFFFFF</color>
+    <color name="card_stroke">#EFE1CD</color>
+    <color name="brand_apricot">#E88D48</color>
+    <color name="brand_apricot_dark">#C9702F</color>
+    <color name="brand_apricot_soft">#FFF0DF</color>
+    <color name="text_cocoa">#4A3426</color>
+    <color name="text_muted">#8A6F5D</color>
+    <color name="sprout_green">#4E9A51</color>
+    <color name="sprout_green_bg">#EBF6EB</color>
+    <color name="coral_stop">#DC5B4F</color>
+    <color name="coral_stop_bg">#FCECEB</color>
+    <color name="ic_launcher_background">#FFF4E0</color>
+    <color name="overlay_badge_bg">#F7FFF7EB</color>
+    <color name="overlay_badge_stroke">#4A3426</color>
+    <color name="overlay_close_bg">#EE4A3426</color>
+</resources>
