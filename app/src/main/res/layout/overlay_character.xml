@@ -5,17 +5,14 @@
     android:layout_height="wrap_content"
     android:clipChildren="false"
     android:clipToPadding="false"
-    android:paddingStart="16dp"
-    android:paddingTop="28dp"
-    android:paddingEnd="16dp"
-    android:paddingBottom="10dp">
+    android:padding="12dp">
 
-    <!-- X 버튼과 숫자 없이 순수 캐릭터만 표시 (위쪽 여백: 점프 시 잘림 방지, 좌우 여백: 쓰다듬기 기울기 잘림 방지) -->
+    <!-- 순수 캐릭터 이미지만 표시 (점프는 윈도우 Y좌표를 직접 움직여 상단 불필요 터치 영역 방지) -->
     <ImageView
         android:id="@+id/ivCharacter"
         android:layout_width="92dp"
         android:layout_height="92dp"
-        android:layout_gravity="center_horizontal|bottom"
+        android:layout_gravity="center"
         android:contentDescription="@string/cd_character"
         android:scaleType="fitCenter"
         android:src="@drawable/character_mascot" />

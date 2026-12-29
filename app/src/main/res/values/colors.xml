@@ -13,6 +13,7 @@
     <color name="coral_stop">#DC5B4F</color>
     <color name="coral_stop_bg">#FCECEB</color>
     <color name="ic_launcher_background">#FFF4E0</color>
+    <color name="ic_launcher_solid">#E88D48</color>
     <color name="overlay_badge_bg">#F7FFF7EB</color>
     <color name="overlay_badge_stroke">#4A3426</color>
     <color name="overlay_close_bg">#EE4A3426</color>
