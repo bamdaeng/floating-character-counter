@@ -1,5 +1,7 @@
 package com.example.floatingcounter
 
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -12,7 +14,9 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -22,17 +26,21 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
-import android.widget.ImageButton
 import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import kotlin.math.abs
+import kotlin.random.Random
 
 /**
- * 다른 앱 위에 드래그 가능한 캐릭터와 숫자 배지를 띄우는 포그라운드 서비스
+ * 다른 앱 위에 순수 캐릭터 이미지만 띄우는 포그라운드 서비스.
+ * - 탭: 살짝 눌렸다 튕기며 숫자 +1 저장 (화면에는 숫자 미표시)
+ * - 좌우 문지르기(쓰다듬기): 제자리에서 신나게 좌우로 흔들림
+ * - 한 방향 드래그: 원하는 위치로 이동 & 위치 저장
+ * - 가만히 두기: 가끔 혼자 폴짝 점프
+ * - 끄기: 메인 앱의 [캐릭터 끄기] 또는 상단 알림의 [끄기]
  */
 class FloatingCharacterService : Service() {
 
@@ -42,30 +50,46 @@ class FloatingCharacterService : Service() {
 
         private const val CHANNEL_ID = "floating_character_channel"
         private const val NOTIFICATION_ID = 1001
+
+        private const val IDLE_JUMP_MIN_DELAY_MS = 3500L
+        private const val IDLE_JUMP_MAX_DELAY_MS = 6500L
     }
 
     private lateinit var windowManager: WindowManager
     private lateinit var notificationManager: NotificationManager
 
+    private val handler = Handler(Looper.getMainLooper())
+    private var activeAnimator: AnimatorSet? = null
+
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var characterContainer: LinearLayout? = null
     private var ivCharacter: ImageView? = null
-    private var tvCountBadge: TextView? = null
-    private var tvPlusOne: TextView? = null
 
     private val pressInterpolator = DecelerateInterpolator()
     private val bounceInterpolator = OvershootInterpolator(2.6f)
 
+    private var isUserInteracting = false
+
+    private val idleJumpRunnable = object : Runnable {
+        override fun run() {
+            val iv = ivCharacter
+            if (iv != null && !isUserInteracting && iv.isAttachedToWindow) {
+                playIdleJump(iv)
+            }
+            scheduleNextIdleJump()
+        }
+    }
+
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
             CounterPrefs.KEY_COUNT -> {
-                val count = CounterPrefs.getCount(this)
-                tvCountBadge?.text = count.toString()
-                updateNotification(count)
+                updateNotification(CounterPrefs.getCount(this))
             }
             CounterPrefs.KEY_SIZE_DP -> {
                 applyCharacterSize(CounterPrefs.getSizeDp(this))
+            }
+            CounterPrefs.KEY_IMAGE_VERSION -> {
+                ivCharacter?.let { CharacterImageHelper.loadInto(this, it) }
             }
         }
     }
@@ -102,6 +126,8 @@ class FloatingCharacterService : Service() {
     }
 
     override fun onDestroy() {
+        cancelIdleJump()
+        cancelAnimations()
         CounterPrefs.unregisterListener(this, prefListener)
         removeOverlay()
         CounterPrefs.setRunning(this, false)
@@ -181,17 +207,15 @@ class FloatingCharacterService : Service() {
         if (overlayView != null) return
 
         val view = LayoutInflater.from(this).inflate(R.layout.overlay_character, null)
-        characterContainer = view.findViewById(R.id.characterContainer)
-        ivCharacter = view.findViewById(R.id.ivCharacter)
-        tvCountBadge = view.findViewById(R.id.tvCountBadge)
-        tvPlusOne = view.findViewById(R.id.tvPlusOne)
-        val btnClose = view.findViewById<ImageButton>(R.id.btnCloseOverlay)
+        val characterView = view.findViewById<ImageView>(R.id.ivCharacter)
+        ivCharacter = characterView
 
-        tvCountBadge?.text = CounterPrefs.getCount(this).toString()
+        // 기본 캐릭터 또는 사용자가 앱 안에서 고른 커스텀 이미지 불러오기
+        CharacterImageHelper.loadInto(this, characterView)
         applyCharacterSize(CounterPrefs.getSizeDp(this))
 
         val displayMetrics = resources.displayMetrics
-        val defaultX = (displayMetrics.widthPixels - dpToPx(120)).coerceAtLeast(0)
+        val defaultX = (displayMetrics.widthPixels - dpToPx(130)).coerceAtLeast(0)
         val defaultY = (displayMetrics.heightPixels * 0.35f).toInt()
 
         val initialX = if (CounterPrefs.hasSavedPosition(this)) {
@@ -217,78 +241,180 @@ class FloatingCharacterService : Service() {
             y = initialY
         }
 
-        // X 버튼으로 바로 끄기
-        btnClose.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            stopSelf()
-        }
-
-        attachDragAndTapListener(view, params)
+        attachInteractionListener(view, characterView, params)
 
         overlayView = view
         layoutParams = params
         windowManager.addView(view, params)
-        view.post { clampAndUpdatePosition() }
+        view.post {
+            clampAndUpdatePosition()
+            scheduleNextIdleJump()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragAndTapListener(view: View, params: WindowManager.LayoutParams) {
+    private fun attachInteractionListener(
+        rootView: View,
+        characterView: ImageView,
+        params: WindowManager.LayoutParams
+    ) {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
-        val target = characterContainer ?: return
+        val petStrokeThreshold = dpToPx(8).toFloat()
+        val petMaxVerticalDrift = dpToPx(44).toFloat()
+        val petMaxShiftPx = dpToPx(6).toFloat()
 
-        target.setOnTouchListener(object : View.OnTouchListener {
+        characterView.setOnTouchListener(object : View.OnTouchListener {
             private var startRawX = 0f
             private var startRawY = 0f
+            private var lastRawX = 0f
             private var startParamX = 0
             private var startParamY = 0
             private var isDragging = false
+            private var isPetting = false
+
+            // 좌우 방향 전환 감지용 (쓰다듬기 판별)
+            private var lastDirection = 0 // -1: 왼쪽, 1: 오른쪽
+            private var distanceInDirection = 0f
+            private var directionReversals = 0
+            private var petCenterRawX = 0f
 
             override fun onTouch(v: View, event: MotionEvent): Boolean {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        isUserInteracting = true
+                        cancelIdleJump()
+                        cancelAnimations()
+
                         startRawX = event.rawX
                         startRawY = event.rawY
+                        lastRawX = event.rawX
+                        petCenterRawX = event.rawX
                         startParamX = params.x
                         startParamY = params.y
+
                         isDragging = false
+                        isPetting = false
+                        lastDirection = 0
+                        distanceInDirection = 0f
+                        directionReversals = 0
+
                         animatePressDown(v)
                         return true
                     }
 
                     MotionEvent.ACTION_MOVE -> {
-                        val dx = event.rawX - startRawX
-                        val dy = event.rawY - startRawY
-                        if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        val totalDx = event.rawX - startRawX
+                        val totalDy = event.rawY - startRawY
+                        val stepDx = event.rawX - lastRawX
+                        lastRawX = event.rawX
+
+                        // 좌우 왕복 문지르기 감지 -> 쓰다듬기 모드 진입
+                        if (!isPetting && abs(totalDy) < petMaxVerticalDrift && abs(stepDx) > 1.5f) {
+                            val dir = if (stepDx > 0f) 1 else -1
+                            if (lastDirection == 0) {
+                                lastDirection = dir
+                                distanceInDirection = abs(stepDx)
+                            } else if (dir == lastDirection) {
+                                distanceInDirection += abs(stepDx)
+                            } else {
+                                if (distanceInDirection >= petStrokeThreshold) {
+                                    directionReversals++
+                                    if (directionReversals >= 1) {
+                                        isPetting = true
+                                        isDragging = false
+                                        petCenterRawX = (startRawX + event.rawX) / 2f
+                                        // 살짝 이동했던 위치가 있으면 원래 자리로 부드럽게 고정
+                                        params.x = clampX(startParamX)
+                                        params.y = clampY(startParamY)
+                                        safeUpdateViewLayout(rootView, params)
+                                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                }
+                                lastDirection = dir
+                                distanceInDirection = abs(stepDx)
+                            }
+                        }
+
+                        if (isPetting) {
+                            // 방향 전환 시 부드러운 햅틱 반응 & 중심점 부드럽게 보정
+                            if (abs(stepDx) > 1.5f) {
+                                val dir = if (stepDx > 0f) 1 else -1
+                                if (dir != lastDirection) {
+                                    if (distanceInDirection >= petStrokeThreshold) {
+                                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                    lastDirection = dir
+                                    distanceInDirection = abs(stepDx)
+                                } else {
+                                    distanceInDirection += abs(stepDx)
+                                }
+                            }
+
+                            val radiusPx = dpToPx(22).toFloat()
+                            val relativeDx = event.rawX - petCenterRawX
+                            if (abs(relativeDx) > radiusPx) {
+                                petCenterRawX = event.rawX - radiusPx * (if (relativeDx > 0f) 1f else -1f)
+                            }
+                            // 손가락 좌우 움직임에 맞춰 귀엽게 좌우 기울기 + 살짝 눌림
+                            val clampedTilt = ((event.rawX - petCenterRawX) / radiusPx).coerceIn(-1f, 1f)
+                            val targetRotation = clampedTilt * 16f
+                            val targetShiftX = clampedTilt * petMaxShiftPx
+
+                            v.animate().cancel()
+                            setBottomPivot(v)
+                            v.rotation = targetRotation
+                            v.translationX = targetShiftX
+                            v.translationY = dpToPx(2).toFloat()
+                            v.scaleX = 1.05f
+                            v.scaleY = 0.94f
+                            return true
+                        }
+
+                        if (!isDragging && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) {
                             isDragging = true
                         }
                         if (isDragging) {
-                            params.x = clampX(startParamX + dx.toInt())
-                            params.y = clampY(startParamY + dy.toInt())
-                            safeUpdateViewLayout(view, params)
+                            params.x = clampX(startParamX + totalDx.toInt())
+                            params.y = clampY(startParamY + totalDy.toInt())
+                            safeUpdateViewLayout(rootView, params)
                         }
                         return true
                     }
 
                     MotionEvent.ACTION_UP -> {
-                        if (isDragging) {
-                            animateRelease(v, bounce = false)
-                            CounterPrefs.savePosition(this@FloatingCharacterService, params.x, params.y)
-                        } else {
-                            // 탭: 살짝 눌렸다가 튕기며 숫자 +1 저장
-                            animateRelease(v, bounce = true)
-                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            val newCount = CounterPrefs.incrementCount(this@FloatingCharacterService)
-                            tvCountBadge?.text = newCount.toString()
-                            updateNotification(newCount)
-                            playPlusOnePop()
+                        isUserInteracting = false
+                        when {
+                            isPetting -> {
+                                playPetFinishWobble(v)
+                            }
+                            isDragging -> {
+                                animateRelease(v, bounce = false)
+                                CounterPrefs.savePosition(
+                                    this@FloatingCharacterService,
+                                    params.x,
+                                    params.y
+                                )
+                            }
+                            else -> {
+                                // 탭: 살짝 눌렸다가 통통 튀며 숫자 +1 조용히 저장
+                                animateRelease(v, bounce = true)
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                val newCount = CounterPrefs.incrementCount(this@FloatingCharacterService)
+                                updateNotification(newCount)
+                            }
                         }
                         isDragging = false
+                        isPetting = false
+                        scheduleNextIdleJump()
                         return true
                     }
 
                     MotionEvent.ACTION_CANCEL -> {
+                        isUserInteracting = false
                         animateRelease(v, bounce = false)
                         isDragging = false
+                        isPetting = false
+                        scheduleNextIdleJump()
                         return true
                     }
                 }
@@ -297,12 +423,18 @@ class FloatingCharacterService : Service() {
         })
     }
 
+    private fun setBottomPivot(view: View) {
+        if (view.width > 0 && view.height > 0) {
+            view.pivotX = view.width / 2f
+            view.pivotY = view.height * 0.92f
+        }
+    }
+
     private fun animatePressDown(view: View) {
         view.animate().cancel()
-        view.pivotX = view.width / 2f
-        view.pivotY = view.height * 0.85f
+        setBottomPivot(view)
         view.animate()
-            .scaleX(1.06f)
+            .scaleX(1.07f)
             .scaleY(0.84f)
             .translationY(dpToPx(4).toFloat())
             .setDuration(75L)
@@ -312,37 +444,130 @@ class FloatingCharacterService : Service() {
 
     private fun animateRelease(view: View, bounce: Boolean) {
         view.animate().cancel()
-        view.pivotX = view.width / 2f
-        view.pivotY = view.height * 0.85f
+        setBottomPivot(view)
         view.animate()
             .scaleX(1f)
             .scaleY(1f)
+            .rotation(0f)
+            .translationX(0f)
             .translationY(0f)
             .setDuration(if (bounce) 240L else 140L)
             .setInterpolator(if (bounce) bounceInterpolator else DecelerateInterpolator())
             .start()
     }
 
-    private fun playPlusOnePop() {
-        val plusOne = tvPlusOne ?: return
-        plusOne.animate().cancel()
-        plusOne.visibility = View.VISIBLE
-        plusOne.alpha = 1f
-        plusOne.translationY = dpToPx(8).toFloat()
-        plusOne.scaleX = 0.8f
-        plusOne.scaleY = 0.8f
+    /**
+     * 쓰다듬고 손을 떼었을 때 신나서 좌우로 살랑살랑 흔들리는 마무리 애니메이션
+     */
+    private fun playPetFinishWobble(view: View) {
+        cancelAnimations()
+        setBottomPivot(view)
 
-        plusOne.animate()
-            .translationY(-dpToPx(24).toFloat())
-            .scaleX(1.1f)
-            .scaleY(1.1f)
-            .alpha(0f)
-            .setDuration(460L)
-            .setInterpolator(DecelerateInterpolator())
-            .withEndAction {
-                plusOne.visibility = View.INVISIBLE
-            }
-            .start()
+        val wobble = ObjectAnimator.ofFloat(
+            view,
+            View.ROTATION,
+            view.rotation,
+            -12f,
+            10f,
+            -6f,
+            3f,
+            0f
+        ).apply {
+            duration = 520L
+            interpolator = DecelerateInterpolator()
+        }
+        val settleScaleX = ObjectAnimator.ofFloat(view, View.SCALE_X, view.scaleX, 1f).apply {
+            duration = 280L
+        }
+        val settleScaleY = ObjectAnimator.ofFloat(view, View.SCALE_Y, view.scaleY, 1f).apply {
+            duration = 280L
+        }
+        val settleX = ObjectAnimator.ofFloat(view, View.TRANSLATION_X, view.translationX, 0f).apply {
+            duration = 280L
+        }
+        val settleY = ObjectAnimator.ofFloat(view, View.TRANSLATION_Y, view.translationY, 0f).apply {
+            duration = 280L
+        }
+
+        activeAnimator = AnimatorSet().apply {
+            playTogether(wobble, settleScaleX, settleScaleY, settleX, settleY)
+            start()
+        }
+    }
+
+    /**
+     * 가만히 있을 때 혼자 웅크렸다가 폴짝 뛰어오르는 점프 애니메이션
+     */
+    private fun playIdleJump(view: View) {
+        cancelAnimations()
+        setBottomPivot(view)
+
+        val crouchY = dpToPx(3).toFloat()
+        val jumpHeight = -dpToPx(20).toFloat()
+
+        // 1단계: 살짝 웅크리기
+        val crouch = AnimatorSet().apply {
+            playTogether(
+                ObjectAnimator.ofFloat(view, View.SCALE_X, 1f, 1.08f),
+                ObjectAnimator.ofFloat(view, View.SCALE_Y, 1f, 0.87f),
+                ObjectAnimator.ofFloat(view, View.TRANSLATION_Y, 0f, crouchY)
+            )
+            duration = 110L
+            interpolator = DecelerateInterpolator()
+        }
+
+        // 2단계: 폴짝 점프 상승
+        val rise = AnimatorSet().apply {
+            playTogether(
+                ObjectAnimator.ofFloat(view, View.SCALE_X, 1.08f, 0.93f),
+                ObjectAnimator.ofFloat(view, View.SCALE_Y, 0.87f, 1.09f),
+                ObjectAnimator.ofFloat(view, View.TRANSLATION_Y, crouchY, jumpHeight)
+            )
+            duration = 200L
+            interpolator = DecelerateInterpolator()
+        }
+
+        // 3단계: 착지
+        val fall = AnimatorSet().apply {
+            playTogether(
+                ObjectAnimator.ofFloat(view, View.SCALE_X, 0.93f, 1.07f),
+                ObjectAnimator.ofFloat(view, View.SCALE_Y, 1.09f, 0.90f),
+                ObjectAnimator.ofFloat(view, View.TRANSLATION_Y, jumpHeight, 0f)
+            )
+            duration = 190L
+            interpolator = AccelerateInterpolator()
+        }
+
+        // 4단계: 말랑하게 제자리 복귀
+        val recover = AnimatorSet().apply {
+            playTogether(
+                ObjectAnimator.ofFloat(view, View.SCALE_X, 1.07f, 1f),
+                ObjectAnimator.ofFloat(view, View.SCALE_Y, 0.90f, 1f)
+            )
+            duration = 180L
+            interpolator = OvershootInterpolator(2.0f)
+        }
+
+        activeAnimator = AnimatorSet().apply {
+            playSequentially(crouch, rise, fall, recover)
+            start()
+        }
+    }
+
+    private fun scheduleNextIdleJump() {
+        cancelIdleJump()
+        val delay = Random.nextLong(IDLE_JUMP_MIN_DELAY_MS, IDLE_JUMP_MAX_DELAY_MS)
+        handler.postDelayed(idleJumpRunnable, delay)
+    }
+
+    private fun cancelIdleJump() {
+        handler.removeCallbacks(idleJumpRunnable)
+    }
+
+    private fun cancelAnimations() {
+        activeAnimator?.cancel()
+        activeAnimator = null
+        ivCharacter?.animate()?.cancel()
     }
 
     private fun applyCharacterSize(sizeDp: Int) {
@@ -364,7 +589,7 @@ class FloatingCharacterService : Service() {
     }
 
     private fun clampX(x: Int): Int {
-        val viewWidth = overlayView?.width ?: dpToPx(110)
+        val viewWidth = overlayView?.width ?: dpToPx(124)
         val maxX = (resources.displayMetrics.widthPixels - viewWidth).coerceAtLeast(0)
         return x.coerceIn(0, maxX)
     }
@@ -394,10 +619,7 @@ class FloatingCharacterService : Service() {
         } finally {
             overlayView = null
             layoutParams = null
-            characterContainer = null
             ivCharacter = null
-            tvCountBadge = null
-            tvPlusOne = null
         }
     }
 

@@ -15,6 +15,7 @@ object CounterPrefs {
     const val KEY_HAS_POS = "has_pos"
     const val KEY_SIZE_DP = "size_dp"
     const val KEY_RUNNING = "is_running"
+    const val KEY_IMAGE_VERSION = "image_version"
 
     const val SIZE_SMALL_DP = 72
     const val SIZE_MEDIUM_DP = 92
@@ -59,6 +60,11 @@ object CounterPrefs {
 
     fun setRunning(context: Context, running: Boolean) {
         prefs(context).edit().putBoolean(KEY_RUNNING, running).apply()
+    }
+
+    fun bumpImageVersion(context: Context) {
+        val next = prefs(context).getInt(KEY_IMAGE_VERSION, 0) + 1
+        prefs(context).edit().putInt(KEY_IMAGE_VERSION, next).apply()
     }
 
     fun registerListener(

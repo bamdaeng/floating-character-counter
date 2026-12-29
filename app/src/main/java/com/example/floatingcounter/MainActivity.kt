@@ -13,6 +13,7 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.animation.OvershootInterpolator
 import android.widget.Toast
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -20,7 +21,7 @@ import com.example.floatingcounter.databinding.ActivityMainBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 /**
- * 권한 설정, 숫자 확인/초기화, 크기 선택, 플로팅 캐릭터 켜기/끄기를 담당하는 메인 화면
+ * 권한 설정, 캐릭터 이미지 변경, 숫자 확인/초기화, 크기 선택, 플로팅 캐릭터 켜기/끄기를 담당하는 메인 화면
  */
 class MainActivity : AppCompatActivity() {
 
@@ -38,6 +39,25 @@ class MainActivity : AppCompatActivity() {
         updatePermissionUi()
     }
 
+    private val pickImageLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri == null) return@registerForActivityResult
+        binding.btnChangeImage.isEnabled = false
+        Thread {
+            val saved = CharacterImageHelper.saveCustomImage(this, uri)
+            runOnUiThread {
+                binding.btnChangeImage.isEnabled = true
+                if (saved) {
+                    refreshCharacterPreview()
+                    Toast.makeText(this, R.string.toast_image_updated, Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, R.string.toast_image_failed, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
             CounterPrefs.KEY_COUNT -> {
@@ -45,6 +65,9 @@ class MainActivity : AppCompatActivity() {
             }
             CounterPrefs.KEY_RUNNING -> {
                 updateToggleButton()
+            }
+            CounterPrefs.KEY_IMAGE_VERSION -> {
+                refreshCharacterPreview()
             }
         }
     }
@@ -56,12 +79,14 @@ class MainActivity : AppCompatActivity() {
 
         setupListeners()
         syncInitialSizeSelection()
+        refreshCharacterPreview()
     }
 
     override fun onStart() {
         super.onStart()
         CounterPrefs.registerListener(this, prefListener)
         binding.tvMainCount.text = CounterPrefs.getCount(this).toString()
+        refreshCharacterPreview()
         updatePermissionUi()
         updateToggleButton()
     }
@@ -83,7 +108,7 @@ class MainActivity : AppCompatActivity() {
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             v.animate().cancel()
             v.pivotX = v.width / 2f
-            v.pivotY = v.height * 0.85f
+            v.pivotY = v.height * 0.88f
             v.animate()
                 .scaleX(1.07f)
                 .scaleY(0.84f)
@@ -99,6 +124,20 @@ class MainActivity : AppCompatActivity() {
                 .start()
             val next = CounterPrefs.incrementCount(this)
             binding.tvMainCount.text = next.toString()
+        }
+
+        // 갤러리에서 캐릭터 이미지 선택 (권한 없이 시스템 포토 피커 사용)
+        binding.btnChangeImage.setOnClickListener {
+            pickImageLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }
+
+        // 기본 캐릭터 이미지로 되돌리기
+        binding.btnResetImage.setOnClickListener {
+            CharacterImageHelper.resetToDefault(this)
+            refreshCharacterPreview()
+            Toast.makeText(this, R.string.toast_image_reset, Toast.LENGTH_SHORT).show()
         }
 
         // 오버레이 권한 설정 화면 열기
@@ -151,6 +190,12 @@ class MainActivity : AppCompatActivity() {
             }
             CounterPrefs.setSizeDp(this, sizeDp)
         }
+    }
+
+    private fun refreshCharacterPreview() {
+        CharacterImageHelper.loadInto(this, binding.ivPreview)
+        binding.btnResetImage.visibility =
+            if (CharacterImageHelper.hasCustomImage(this)) View.VISIBLE else View.GONE
     }
 
     private fun syncInitialSizeSelection() {
